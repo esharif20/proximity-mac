@@ -24,6 +24,7 @@ public struct PresenceEngine {
     private var recheckNotBefore: Double = -.infinity
     /// Set by "go to sleep" said at the desk: a close face must not undo it until the person has left once.
     private var sleptAtDesk = false
+    private var deskEmptySince: Double?
     /// When the current Away began; watching stops `stopWatchingAfterMinutes` later (overnight, say).
     private var awayStarted: Double = 0
     /// Why the current Away began, so watching again after `stoppedWatching` says so again.
@@ -38,12 +39,11 @@ public struct PresenceEngine {
     /// The linked phone or watch: near or far by its signal, with hysteresis between the two levels.
     private var phoneNear: Bool?
     private var phoneReadAt: Double?
-    /// When the phone last turned far, so a brief dip does not count as leaving.
-    private var phoneFarSince: Double?
     /// A phone not heard from for this long may be off or out of range, so it says nothing.
     static let phoneStaleAfter = 30.0
-    /// A phone far for this long while checking means the person has left with it.
-    static let phoneFarFor = 10.0
+    /// After "go to sleep", nobody seen for this long means the person has left, so coming back wakes the
+    /// screens. Unlike `absenceBeforeAway`, it need not cover a short break: the person chose to leave.
+    static let leftAfterSleepFor = 15.0
 
     /// The latest Command dropped because the Owner was not seen recently, so the app can say why.
     /// Cleared by the next accepted Command.
@@ -107,7 +107,13 @@ public struct PresenceEngine {
         case .observation(let o):
             noteOwner(o, at: now)
             guard o.person && (o.distanceCm ?? 0) <= settings.deskRadiusCm else {
-                sleptAtDesk = false
+                // "Go to sleep" means "I'm heading out": once nobody has been seen for a short while, sitting
+                // down again wakes the screens. One missed frame while still at the desk is not leaving.
+                if sleptAtDesk {
+                    let since = deskEmptySince ?? now
+                    deskEmptySince = since
+                    if now - since >= Self.leftAfterSleepFor { sleptAtDesk = false }
+                }
                 // Someone looking down at a phone often shows no face, but they still move.
                 if case .grace = state, o.motion == true, motionReturns < Self.maxMotionReturns {
                     motionReturns += 1
@@ -117,6 +123,7 @@ public struct PresenceEngine {
                 return
             }
             motionReturns = 0
+            deskEmptySince = nil
             if state == .away && sleptAtDesk { return }
             // Only waking from Away is gated: before Away any close person counts, so a mismatch
             // can never be what turns the screens off.
@@ -142,6 +149,7 @@ public struct PresenceEngine {
             lastIgnoredCommand = nil
             goAway(now, .sleepCommand, &out)
             sleptAtDesk = true
+            deskEmptySince = nil
         case .command(.wake):
             lastIgnoredCommand = nil
             switch settings.wakeUpMode {
@@ -174,17 +182,14 @@ public struct PresenceEngine {
         phoneReadAt = now
         if rssi >= phone.nearRssi {
             phoneNear = true
-            phoneFarSince = nil
-        } else if rssi <= phone.farRssi, phoneNear != false {
+        } else if rssi <= phone.farRssi {
             phoneNear = false
-            phoneFarSince = now
         }
     }
 
     private mutating func forgetPhone() {
         phoneNear = nil
         phoneReadAt = nil
-        phoneFarSince = nil
     }
 
     private func phoneIsFresh(at now: Double) -> Bool {
@@ -193,14 +198,6 @@ public struct PresenceEngine {
 
     private func phoneIsNear(at now: Double) -> Bool { phoneIsFresh(at: now) && phoneNear == true }
 
-    /// The absence a check needs before grace: shorter once the phone has clearly gone with the person.
-    private func absenceNeeded(at now: Double) -> (seconds: Double, why: PresenceReason) {
-        if phoneIsFresh(at: now), phoneNear == false, let since = phoneFarSince, now - since >= Self.phoneFarFor,
-           Self.phoneFarFor < settings.absenceBeforeAway {
-            return (Self.phoneFarFor, .phoneLeft)
-        }
-        return (settings.absenceBeforeAway, .nobodySeen)
-    }
 
     /// With "Voice needs me" on, a Command counts only from someone recently recognised as the Owner,
     /// so a voice from across the room cannot drive the screens.
@@ -286,8 +283,9 @@ public struct PresenceEngine {
             }
         }
         switch state {
-        case .checking where now - checkStarted >= absenceNeeded(at: now).seconds:
-            reason = absenceNeeded(at: now).why
+        // A phone that left does not shorten this: a short break away from the desk keeps the screens on.
+        case .checking where now - checkStarted >= settings.absenceBeforeAway:
+            reason = .nobodySeen
             state = .grace(until: now + Double(settings.graceSeconds))
             setGrace(true, &out)
         case .grace(let until) where now >= until:

@@ -110,7 +110,7 @@ public enum PresenceState: Codable, Sendable, Equatable {
 /// Why the engine is in its current state, shown as one line in the menu.
 public enum PresenceReason: String, Codable, Sendable {
     case turnedOff, typing, seenClose, ownerSeen, phoneNear, mediaPlaying, command, holdCommand
-    case checking, nobodySeen, phoneLeft, sleepCommand, stoppedWatching
+    case checking, nobodySeen, sleepCommand, stoppedWatching
 }
 
 /// The phone or watch chosen in Setup. Signal levels are measured there, standing at the desk and across the room.

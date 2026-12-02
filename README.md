@@ -16,7 +16,7 @@ While a video or a presentation is playing, Proximity Mac keeps the screens on, 
 
 ## Phone link
 
-You can link your phone or Apple Watch in Setup. Its Bluetooth signal says whether it is near the desk, which helps when the camera can't see you: a phone still at the desk keeps the screens on, and a phone that has left with you counts towards Away. The Phone link never wakes the screens by itself, because a phone can be left on the desk.
+You can link your phone or Apple Watch in Setup. Its Bluetooth signal says whether it is near the desk, which helps when the camera can't see you: a phone still at the desk keeps the screens on. A phone that has left with you does not shorten the wait, so a short break keeps the screens on. The Phone link never wakes the screens by itself, because a phone can be left on the desk.
 
 Setup lists the named devices nearby with their signal. Pick yours, hold it at the desk while Setup measures for 5 seconds, then take it to your bed or the door and measure again. If the two places are less than 8 dB apart, Setup says the signal can't tell them apart and doesn't save the link. Settings > Phone or watch shows the device, its signal now, and "Forget".
 
@@ -128,6 +128,8 @@ scripts/bundle.sh               # builds dist/Proximity Mac.app
 ```sh
 SIGN_IDENTITY="Proximity Mac Dev" scripts/bundle.sh
 ```
+
+`scripts/bundle.sh` picks up a certificate named "Proximity Mac Dev" by itself, so after you make it once, a plain `scripts/bundle.sh` keeps the permissions.
 
 ## Resource budget
 

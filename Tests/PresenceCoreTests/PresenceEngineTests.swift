@@ -125,6 +125,21 @@ private struct Driver {
         #expect(d.state == .away)
     }
 
+    @Test func sleepAtDeskIgnoresAMissedFrameButNotARealAbsence() {
+        var settings = Settings()
+        settings.absenceBeforeAway = 300
+        var d = Driver(settings)
+        d.at(5, .command(.sleep))
+        d.at(7, nobody)
+        #expect(d.at(9, close) == [], "one missed frame must not wake the screens")
+        #expect(d.state == .away)
+        d.at(11, nobody)
+        #expect(d.at(20, close) == [], "9 s unseen is still at the desk")
+        d.at(22, nobody)
+        d.at(37, nobody)
+        #expect(d.at(39, close).prefix(1) == [.screensOn], "back after leaving for 15 s, however long Away after is")
+    }
+
     @Test func wakeHoldsUntilSleepOrDesk() {
         var d = Driver(); d.toAway()
         #expect(d.at(100, .command(.wake)).prefix(1) == [.screensOn])
@@ -320,14 +335,16 @@ private struct Driver {
         #expect(e.handle(close, at: 6) == [])
         #expect(e.state == .away)
         _ = e.handle(.observation(Observation(source: .camera, person: false)), at: 8)
-        #expect(e.handle(close, at: 20).prefix(2) == [.screensOn, .sample(.off)])
+        _ = e.handle(.observation(Observation(source: .camera, person: false)), at: 38)
+        #expect(e.handle(close, at: 40).prefix(2) == [.screensOn, .sample(.off)])
         #expect(e.state == .present)
     }
 
     @Test func farSightingCountsAsLeft() {
         var e = sleptAtDesk()
         _ = e.handle(.observation(Observation(source: .camera, person: true, distanceCm: 300)), at: 8)
-        _ = e.handle(close, at: 20)
+        _ = e.handle(.observation(Observation(source: .camera, person: true, distanceCm: 300)), at: 38)
+        _ = e.handle(close, at: 40)
         #expect(e.state == .present)
     }
 
@@ -989,34 +1006,13 @@ private func linked(onlyWakeForMe: Bool = false) -> Settings {
         #expect(e.at(73, stranger) == [])
     }
 
-    @Test func aPhoneFarForTenSecondsShortensTheCheck() {
+    @Test func aPhoneThatLeftDoesNotShortenTheCheck() {
         var d = Driver(linked())
         d.toChecking()
         d.at(31, phone(-90))
-        d.at(35, phone(-85))
-        #expect(d.at(40, .tick) == [], "far for only 9 s")
-        #expect(d.at(41, phone(-88)) == [.showGrace(seconds: 10)])
-        #expect(d.engine.reason == .phoneLeft)
-    }
-
-    @Test func theShortCheckStillNeedsTenSecondsOfAbsence() {
-        var d = Driver(linked())
-        d.at(1, phone(-90))
-        d.at(10, .idle(seconds: 10))
-        d.at(25, phone(-90))
-        d.at(30, .idle(seconds: 30))
-        #expect(d.at(39, .tick) == [])
-        #expect(d.at(40, .tick) == [.showGrace(seconds: 10)])
-    }
-
-    @Test func aBriefDipDoesNotShortenTheCheck() {
-        var d = Driver(linked())
-        d.toChecking()
-        d.at(31, phone(-90))
-        d.at(36, phone(-55))
-        d.at(38, phone(-90))
-        #expect(d.at(45, .tick) == [])
-        #expect(d.at(48, phone(-90)) == [.showGrace(seconds: 10)])
+        #expect(d.at(45, phone(-90)) == [], "a short break with the phone keeps the screens on")
+        #expect(d.at(60, .tick) == [.showGrace(seconds: 10)])
+        #expect(d.engine.reason == .nobodySeen)
     }
 
     @Test func aStaleFarPhoneDoesNotShortenTheCheck() {

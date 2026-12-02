@@ -4,10 +4,10 @@ import Testing
 @Suite struct CommandParserTests {
     private func parse(_ s: String) -> Command? { CommandParser.parse(s, triggerWord: "screen") }
 
-    @Test(arguments: ["Screen, wake up", "screen wake up.", "Hey screen, turn on!", "SCREEN TURN ON", "screen, please wake up"])
+    @Test(arguments: ["Screen, wake up", "screen wake up.", "Hey screen, turn on!", "SCREEN TURN ON", "screen, please wake up", "Screen, turned on."])
     func wakes(_ s: String) { #expect(parse(s) == .wake) }
 
-    @Test(arguments: ["Screen, go to sleep", "screen sleep", "Hey, Screen: turn off.", "screen go to sleep please"])
+    @Test(arguments: ["Screen, go to sleep", "screen sleep", "Hey, Screen: turn off.", "screen go to sleep please", "Screen off", "Screen, turned off."])
     func sleeps(_ s: String) { #expect(parse(s) == .sleep) }
 
     @Test func holds() {

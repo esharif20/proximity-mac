@@ -17,8 +17,12 @@ struct SettingsView: View {
             Section("Presence") {
                 Stepper("Check after \(Int(coordinator.settings.idleBeforeCheck)) s idle",
                         value: $coordinator.settings.idleBeforeCheck, in: 10...600, step: 5)
-                Stepper("Away after \(Int(coordinator.settings.absenceBeforeAway)) s unseen",
-                        value: $coordinator.settings.absenceBeforeAway, in: 10...600, step: 5)
+                // Long enough to cover a short break (toilet, a drink) without the screens going off.
+                Picker("Away after unseen for", selection: $coordinator.settings.absenceBeforeAway) {
+                    ForEach(Array(Set([30, 60, 120, 300, 600, 900, coordinator.settings.absenceBeforeAway])).sorted(), id: \.self) { s in
+                        Text(s < 60 ? "\(Int(s)) s" : "\(Int(s / 60)) min").tag(s)
+                    }
+                }
                 Stepper("Countdown \(coordinator.settings.graceSeconds) s",
                         value: $coordinator.settings.graceSeconds, in: 3...60)
                 Stepper("Desk radius \(Int(coordinator.settings.deskRadiusCm)) cm",
@@ -121,8 +125,9 @@ struct SettingsView: View {
             coordinator.setPreviewing(false)
             phoneSignal.listen(to: nil)
         }
+        // Taller than most screens, so the Form scrolls inside a capped window instead of running off the bottom.
         .frame(width: 420)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 360, idealHeight: 640)
     }
 
     private func setOpensAtLogin(_ on: Bool) {

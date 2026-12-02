@@ -26,7 +26,6 @@ enum StatusText {
         case .holdCommand: "Held on by voice"
         case .checking: "Looking for you"
         case .nobodySeen: "Nobody seen for \(duration(unseenSeconds))"
-        case .phoneLeft: "Your phone left"
         case .sleepCommand: "Turned off by voice"
         case .stoppedWatching: "Camera stopped for the night"
         }

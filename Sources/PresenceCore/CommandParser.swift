@@ -7,8 +7,9 @@ public enum CommandParser {
     /// Beyond a day the number was misheard, not meant.
     static let absurdMinutes = 24 * 60
 
-    static let wake: Set<[String]> = [["wake", "up"], ["turn", "on"]]
-    static let sleep: Set<[String]> = [["go", "to", "sleep"], ["sleep"], ["turn", "off"]]
+    // Speech often hears "turn" as "turned", so both forms count.
+    static let wake: Set<[String]> = [["wake", "up"], ["turn", "on"], ["turned", "on"]]
+    static let sleep: Set<[String]> = [["go", "to", "sleep"], ["sleep"], ["turn", "off"], ["turned", "off"], ["off"]]
     static let holdPrefixes: [[String]] = [["keep", "it", "on", "for"], ["keep", "on", "for"], ["stay", "on", "for"], ["for"], []]
     static let negations: Set<String> = ["dont", "not", "never", "no", "stop"]
 
