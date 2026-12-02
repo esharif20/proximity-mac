@@ -106,6 +106,7 @@ final class Coordinator {
     /// For the Why line, read when the menu draws rather than redrawn every second.
     @ObservationIgnored private var lastIdle = 0.0
     @ObservationIgnored private var lastSeenAt: Double?
+    @ObservationIgnored private var lastSampleAt: Double?
     /// The engine's clock, updated on every event without redrawing anything.
     @ObservationIgnored private var clock: Double
     /// Mirrors the stored setting so the per-event check doesn't read UserDefaults.
@@ -153,6 +154,7 @@ final class Coordinator {
         seams.camera.onObservation { [weak self] observation in
             let observation = bench?.rewrite(observation) ?? observation
             Task { @MainActor in
+                self?.lastSampleAt = ProcessInfo.processInfo.systemUptime
                 if let distance = observation.distanceCm { self?.lastDistanceCm = distance }
                 if let brightness = observation.brightness { self?.lastBrightness = brightness }
                 self?.observed(observation)
@@ -330,6 +332,12 @@ final class Coordinator {
             unseenSeconds: lastSeenAt.map { now - $0 } ?? lastIdle)
     }
 
+    /// The camera line for the menu; nil unless the camera is sampling and has reported.
+    func cameraLine() -> String? {
+        guard engineMode != .off, let lastSampleAt else { return nil }
+        return StatusText.cameraChecked(secondsAgo: ProcessInfo.processInfo.systemUptime - lastSampleAt)
+    }
+
     /// Mouse movement over a black monitor: read idle time now rather than at the next tick, so the
     /// screens come back within a second. The engine still decides.
     private func inputSeen() {
@@ -435,7 +443,7 @@ final class Coordinator {
         case .showGrace(let seconds):
             now = clock
             graceUntil = clock + Double(seconds)
-            if !overlay.isShowing { overlay.show(GraceNotice(coordinator: self)) }
+            if !overlay.isShowing { overlay.show(GraceNotice(coordinator: self), dimOver: seconds) }
         case .hideGrace:
             guard graceUntil != nil else { return }
             graceUntil = nil

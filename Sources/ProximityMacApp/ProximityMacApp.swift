@@ -56,6 +56,9 @@ private struct MenuContent: View {
         if let why = coordinator.whyLine() {
             Text(why)
         }
+        if let camera = coordinator.cameraLine() {
+            Text(camera).font(.caption).foregroundStyle(.secondary)
+        }
         if coordinator.tooDarkToSee {
             Text("Too dark to see you")
         }
@@ -68,6 +71,7 @@ private struct MenuContent: View {
         if let command = coordinator.lastCommand {
             Text("Last command: \(StatusText.command(command))")
         }
+        Text(StatusText.privacy).font(.caption).foregroundStyle(.secondary)
         Toggle("On", isOn: $coordinator.isEnabled)
         if coordinator.isLogging {
             Button("That was wrong") { coordinator.markWrong() }

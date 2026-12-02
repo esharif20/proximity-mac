@@ -1,11 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// The Grace countdown on every screen. Panels are click-through and never become key, so the
-/// person's typing and focus stay exactly where they were.
+/// The Grace countdown on every screen, over a black layer that deepens as the countdown runs.
+/// Panels are click-through and never become key, so the person's typing and focus stay exactly
+/// where they were.
 @MainActor
 final class GraceOverlay {
     private var panels: [NSPanel] = []
+    /// Where the dim ramp ends, and when it started and how long it runs.
+    private static let dimAlpha: CGFloat = 0.75
+    private var dim: (start: Date, seconds: Double)?
     private var content: (() -> AnyView)?
     private var screenObserver: (any NSObjectProtocol)?
 
@@ -20,13 +24,15 @@ final class GraceOverlay {
 
     var isShowing: Bool { content != nil }
 
-    func show(_ view: some View) {
+    func show(_ view: some View, dimOver seconds: Int) {
         content = { AnyView(view) }
+        dim = (Date(), Double(seconds))
         rebuild()
     }
 
     func hide() {
         content = nil
+        dim = nil
         panels.forEach { $0.orderOut(nil) }
         panels = []
     }
@@ -50,7 +56,30 @@ final class GraceOverlay {
                 }
             }
             panels.append(panel)
+            if !reduceMotion, let dim { panels.append(Self.makeDimPanel(on: screen, dim: dim)) }
         }
+    }
+
+    /// Black, click-through, below the notice. Joining mid-ramp (a display change) resumes where it was.
+    private static func makeDimPanel(on screen: NSScreen, dim: (start: Date, seconds: Double)) -> NSPanel {
+        let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+        panel.isOpaque = false
+        panel.backgroundColor = .black
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let remaining = max(0.1, dim.seconds - Date().timeIntervalSince(dim.start))
+        panel.alphaValue = dimAlpha * CGFloat(1 - remaining / dim.seconds)
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = remaining
+            context.timingFunction = CAMediaTimingFunction(name: .linear)
+            panel.animator().alphaValue = dimAlpha
+        }
+        return panel
     }
 
     private static func makePanel(on screen: NSScreen, content: AnyView) -> NSPanel {

@@ -31,6 +31,13 @@ enum StatusText {
         }
     }
 
+    /// The menu's camera line, or nil when the camera is not sampling.
+    static func cameraChecked(secondsAgo: Double?) -> String? {
+        secondsAgo.map { "Camera last checked \(duration($0)) ago" }
+    }
+
+    static let privacy = "No images or sound are ever saved."
+
     /// "3 s" under a minute and a half, then whole minutes, so a night Away does not read "5412 s".
     static func duration(_ seconds: Double) -> String {
         let s = max(0, Int(seconds.rounded(.down)))
