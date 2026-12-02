@@ -27,6 +27,16 @@ public struct LabFace: Sendable {
     public var yawDeg, pitchDeg, rollDeg, distanceCm, horizontalAngleDeg: Double
 }
 
+/// Why enrolment ended without a Face signature.
+public enum EnrolmentFailure: Error, Equatable, Sendable {
+    /// More than one face was in view, so the samples could mix two people.
+    case severalFaces
+    /// Too many samples disagreed with the rest to trust the signature.
+    case inconsistentSamples
+    /// Time ran out or the lab stopped before enough clear views were collected.
+    case incomplete
+}
+
 public struct LabHand: Sendable {
     /// Always 21 joints in `LabGeometry.handJoints` order. A joint Vision could not see is NaN.
     public var joints: [CGPoint]
@@ -60,7 +70,9 @@ public final class VisionLab: @unchecked Sendable {
         var embeddings: [[Float]] = []
         var target: Int
         var progress: @Sendable (Int) -> Void
+        var failure: EnrolmentFailure?
         var done: Bool { embeddings.count >= target }
+        var finished: Bool { done || failure != nil }
     }
 
     private let state = Mutex(State())
@@ -141,11 +153,13 @@ public final class VisionLab: @unchecked Sendable {
     }
 
     /// Collects `samples` face embeddings from sharp, roughly frontal frames, each in a pose not already
-    /// taken, and builds the owner's signature from them. Nil when the lab stops or time runs out.
-    public func enrolOwner(samples: Int = 20, progress: @escaping @Sendable (Int) -> Void) async -> FaceSignature? {
+    /// taken, and builds the owner's signature from them. Fails at once if a second face comes into view.
+    public func enrolOwner(
+        samples: Int = 20, progress: @escaping @Sendable (Int) -> Void
+    ) async -> Result<FaceSignature, EnrolmentFailure> {
         state.withLock { $0.enrolment = Enrolment(target: max(1, samples), progress: progress) }
         let began = ProcessInfo.processInfo.systemUptime
-        while !Task.isCancelled, state.withLock({ $0.running && !($0.enrolment?.done ?? true) }),
+        while !Task.isCancelled, state.withLock({ $0.running && !($0.enrolment?.finished ?? true) }),
               ProcessInfo.processInfo.systemUptime - began < Self.enrolmentTimeout {
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -153,8 +167,9 @@ public final class VisionLab: @unchecked Sendable {
             defer { s.enrolment = nil }
             return s.enrolment
         }
-        guard let enrolment, enrolment.done else { return nil }
-        return FaceRecognizer.signature(from: enrolment.embeddings)
+        if let failure = enrolment?.failure { return .failure(failure) }
+        guard let enrolment, enrolment.done else { return .failure(.incomplete) }
+        return FaceRecognizer.signature(from: enrolment.embeddings).map { .success($0) } ?? .failure(.inconsistentSamples)
     }
 
     // MARK: - Capture
@@ -240,14 +255,16 @@ public final class VisionLab: @unchecked Sendable {
 
     private func analyse(_ pixels: CVPixelBuffer) {
         let now = ProcessInfo.processInfo.systemUptime
-        let (running, calibration, enrolling) = state.withLock { ($0.running, $0.calibration, $0.enrolment.map { !$0.done } ?? false) }
+        let (running, calibration, enrolling) = state.withLock { ($0.running, $0.calibration, $0.enrolment.map { !$0.finished } ?? false) }
         guard running else { return }
         let imageWidth = Double(CVPixelBufferGetWidth(pixels))
         let began = ProcessInfo.processInfo.systemUptime
         guard let result = pipeline.analyse(pixels, calibration: calibration, quality: enrolling) else { return }
         let visionMs = (ProcessInfo.processInfo.systemUptime - began) * 1000
 
-        if enrolling, let face = result.face, let observation = result.faceObservation,
+        if enrolling, result.faceCount > 1 {
+            state.withLock { $0.enrolment?.failure = .severalFaces }
+        } else if enrolling, let face = result.face, let observation = result.faceObservation,
            let quality = result.faceQuality {
             enrol(pixels, observation: observation, yaw: face.yawDeg, pitch: face.pitchDeg, quality: quality)
         }
@@ -268,14 +285,14 @@ public final class VisionLab: @unchecked Sendable {
 
     private func enrol(_ pixels: CVPixelBuffer, observation: VNFaceObservation, yaw: Double, pitch: Double, quality: Float) {
         let candidate = state.withLock { s -> Bool in
-            guard let enrolment = s.enrolment, !enrolment.done else { return false }
+            guard let enrolment = s.enrolment, !enrolment.finished else { return false }
             return enrolment.filter.isCandidate(yawDeg: yaw, pitchDeg: pitch, quality: quality)
         }
         // The embedding runs outside the lock: it is a model call of several milliseconds. The pose is
         // recorded only once it succeeds, so a failed embedding does not block that pose for good.
         guard candidate, let embedding = pipeline.recognizer.embedding(of: pixels, face: observation) else { return }
         let report = state.withLock { s -> (@Sendable (Int) -> Void, Int)? in
-            guard s.enrolment != nil, !(s.enrolment?.done ?? true) else { return nil }
+            guard s.enrolment != nil, !(s.enrolment?.finished ?? true) else { return nil }
             s.enrolment?.filter.record(yawDeg: yaw, pitchDeg: pitch)
             s.enrolment?.embeddings.append(embedding)
             return s.enrolment.map { ($0.progress, $0.embeddings.count) }
@@ -406,6 +423,7 @@ private struct LabAnalysis {
     var image: CGImage
     var face: LabFace?
     var faceObservation: VNFaceObservation?
+    var faceCount = 0
     var faceQuality: Float?
     var hands: [LabHand]
     var body: CGRect?
@@ -456,7 +474,8 @@ private final class LabPipeline {
         let body = bodies.results?.max { $0.boundingBox.width < $1.boundingBox.width }
             .map { LabGeometry.mirrored($0.boundingBox) }
         return LabAnalysis(
-            image: image, face: face, faceObservation: observation, faceQuality: faceQuality,
+            image: image, face: face, faceObservation: observation, faceCount: faces.results?.count ?? 0,
+            faceQuality: faceQuality,
             hands: labHands, body: body)
     }
 

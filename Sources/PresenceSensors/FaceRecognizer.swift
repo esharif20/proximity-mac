@@ -22,11 +22,18 @@ public final class FaceRecognizer: Sendable {
     /// SFace's published cosine threshold for "same person" is 0.363; this sits higher because a
     /// false accept (someone else waking the screens) is what the Owner asked to prevent.
     public static let defaultThreshold: Float = 0.55
+    /// Bounds on the threshold calibrated at enrolment, so an odd enrolment cannot make it trivial or unreachable.
+    static let thresholdRange: ClosedRange<Float> = 0.45...0.65
+    static let thresholdMargin: Float = 0.05
+    /// An enrolment sample this far from the rest (another face, a bad crop) is dropped.
+    static let minSampleAgreement: Float = 0.4
     static let minimumSamples = 10
     static let maximumCentroids = 3
     static let embeddingLength = 128
     /// The model is about 18 MB in memory; it is dropped once recognition has been idle this long.
     static let releaseAfterSeconds: Double = 60
+    /// Frames are embedded at the width the presence camera uses, so enrolment and matching see the same detail.
+    static let embeddingImageWidth = 640.0
 
     /// Core ML documents MLModel predictions as safe from any thread; the type just is not marked Sendable.
     private struct SharedModel: @unchecked Sendable {
@@ -37,6 +44,7 @@ public final class FaceRecognizer: Sendable {
         var model: SharedModel?
         var lastUse: Double = 0
         var releaseScheduled = false
+        var keepLoaded = false
     }
 
     private let state = Mutex(State())
@@ -111,13 +119,28 @@ public final class FaceRecognizer: Sendable {
         guard CVPixelBufferCreate(nil, 112, 112, kCVPixelFormatType_32BGRA, attributes as CFDictionary, &out) == kCVReturnSuccess,
               let out
         else { return nil }
-        let image = CIImage(cvPixelBuffer: pixels).transformed(by: transform)
+        var source = CIImage(cvPixelBuffer: pixels)
+        var transform = transform
+        let width = Double(CVPixelBufferGetWidth(pixels))
+        if width > Self.embeddingImageWidth {
+            // A separate Lanczos pass, because Core Image folds a plain scale into the alignment and skips the downscale.
+            let scale = Self.embeddingImageWidth / width
+            source = source.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: scale])
+            transform = CGAffineTransform(scaleX: 1 / scale, y: 1 / scale).concatenating(transform)
+        }
+        let image = source.transformed(by: transform)
             .cropped(to: CGRect(x: 0, y: 0, width: 112, height: 112))
         context.render(image, to: out, bounds: CGRect(x: 0, y: 0, width: 112, height: 112), colorSpace: CGColorSpaceCreateDeviceRGB())
         return out
     }
 
     // MARK: - Model lifetime
+
+    /// Keeps the model loaded, loading it now, while a wake check may come at any moment (Away).
+    public func keepLoaded(_ keep: Bool) {
+        state.withLock { $0.keepLoaded = keep }
+        if keep { _ = loadedModel() }
+    }
 
     private func loadedModel() -> MLModel? {
         let now = ProcessInfo.processInfo.systemUptime
@@ -143,6 +166,7 @@ public final class FaceRecognizer: Sendable {
             let now = ProcessInfo.processInfo.systemUptime
             let wait = self.state.withLock { s -> Double? in
                 let idle = now - s.lastUse
+                if s.keepLoaded { return Self.releaseAfterSeconds }
                 if idle >= Self.releaseAfterSeconds {
                     s.model = nil
                     s.releaseScheduled = false
@@ -164,21 +188,40 @@ public final class FaceRecognizer: Sendable {
     // MARK: - Signature maths
 
     /// The mean of the enrolment embeddings plus up to three cluster centres, so a few distinct poses or
-    /// lighting conditions each get their own vector. Nil with fewer than ten samples.
+    /// lighting conditions each get their own vector, and a threshold calibrated from the samples themselves.
+    /// Samples that disagree with the rest are dropped first. Nil with fewer than ten samples left.
     public static func signature(from embeddings: [[Float]]) -> FaceSignature? {
-        let samples = embeddings.filter { $0.count == embeddingLength }.map(normalised)
+        let all = embeddings.filter { $0.count == embeddingLength }.map(normalised)
+        guard all.count >= minimumSamples else { return nil }
+        let samples = all.indices.filter { i in
+            cosine(all[i], normalised(average(all.indices.filter { $0 != i }.map { all[$0] }))) >= minSampleAgreement
+        }.map { all[$0] }
         guard samples.count >= minimumSamples else { return nil }
-        let mean = normalised(average(samples))
+        // Each sample scored against a signature built without it, the way a new frame is scored at match time.
+        let ownScores = samples.indices.map { i in
+            score(samples[i], FaceSignature(vectors: vectors(from: samples.indices.filter { $0 != i }.map { samples[$0] })))
+        }
+        return FaceSignature(vectors: vectors(from: samples), threshold: threshold(fromOwnScores: ownScores))
+    }
+
+    private static func vectors(from samples: [[Float]]) -> [[Float]] {
         // A cluster this small is a stray frame (someone else, a half-visible face), not a pose of the
         // Owner; kept, it would match that stray on its own and bypass the threshold.
         let minimumCluster = max(3, samples.count / 5)
-        let centroids = kMeans(samples, k: maximumCentroids, minimumCluster: minimumCluster)
-        return FaceSignature(vectors: [mean] + centroids)
+        return [normalised(average(samples))] + kMeans(samples, k: maximumCentroids, minimumCluster: minimumCluster)
     }
 
-    public static func matches(_ embedding: [Float], _ signature: FaceSignature) -> Bool {
-        guard let best = signature.vectors.map({ cosine(embedding, $0) }).max() else { return false }
-        return best >= signature.threshold
+    /// The 5th percentile of the Owner's own scores less a margin, clamped to `thresholdRange`.
+    static func threshold(fromOwnScores scores: [Float]) -> Float {
+        guard !scores.isEmpty else { return defaultThreshold }
+        let sorted = scores.sorted()
+        let p5 = sorted[max(0, Int((Double(sorted.count) * 0.05).rounded(.up)) - 1)]
+        return min(max(p5 - thresholdMargin, thresholdRange.lowerBound), thresholdRange.upperBound)
+    }
+
+    /// The best cosine between the embedding and any signature vector; -1 with no vectors.
+    public static func score(_ embedding: [Float], _ signature: FaceSignature) -> Float {
+        signature.vectors.map { cosine(embedding, $0) }.max() ?? -1
     }
 
     static func cosine(_ a: [Float], _ b: [Float]) -> Float {

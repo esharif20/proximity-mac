@@ -7,6 +7,7 @@ import struct PresenceCore.PhoneLink
 import class PresenceSensors.BLESource
 import struct PresenceSensors.FoundDevice
 import class PresenceSensors.VisionLab
+import enum PresenceSensors.EnrolmentFailure
 import struct PresenceSensors.LabFrame
 
 /// The Setup walkthrough's state. The vision runs only while the window is open; nothing it sees is
@@ -33,6 +34,8 @@ final class SetupModel {
     private(set) var enrolSamples = 0
     private(set) var isEnrolling = false
     private(set) var enrolled = false
+    /// Why the last enrolment failed, in words for the person; nil when it worked or has not run.
+    private(set) var enrolError: String?
     private(set) var voiceLevel: Float = 0
     private(set) var heardWords: String?
     private(set) var heardCommand: Command?
@@ -160,13 +163,21 @@ final class SetupModel {
         guard !isEnrolling else { return }
         isEnrolling = true
         enrolSamples = 0
+        enrolError = nil
         task = Task {
-            let signature = await lab.enrolOwner(samples: Self.enrolTotal) { [weak self] count in
+            let result = await lab.enrolOwner(samples: Self.enrolTotal) { [weak self] count in
                 Task { @MainActor in self?.enrolSamples = count }
             }
             isEnrolling = false
-            if let signature, coordinator.saveFaceSignature(signature) {
-                enrolled = true
+            switch result {
+            case .success(let signature):
+                if coordinator.saveFaceSignature(signature) { enrolled = true }
+            case .failure(.severalFaces):
+                enrolError = "More than one face was in view. Try again with only you in front of the camera."
+            case .failure(.inconsistentSamples):
+                enrolError = "The views of your face did not agree. Try again in steady light, facing the screen."
+            case .failure(.incomplete):
+                enrolError = "Not enough clear views of your face. Try again in better light."
             }
         }
     }

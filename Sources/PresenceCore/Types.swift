@@ -28,10 +28,12 @@ public struct Observation: Codable, Sendable, Equatable {
     public var rssi: Double?
     /// The camera saw movement in front of the screen since its previous Observation.
     public var motion: Bool?
+    /// The score `owner` was decided on: mean cosine of the check's frames against the Face signature.
+    public var ownerScore: Double?
 
     public init(
         source: SourceKind, person: Bool, distanceCm: Double? = nil, facingScreen: Bool? = nil, owner: Bool? = nil,
-        brightness: Double? = nil, rssi: Double? = nil, motion: Bool? = nil
+        brightness: Double? = nil, rssi: Double? = nil, motion: Bool? = nil, ownerScore: Double? = nil
     ) {
         self.source = source
         self.person = person
@@ -41,6 +43,7 @@ public struct Observation: Codable, Sendable, Equatable {
         self.brightness = brightness
         self.rssi = rssi
         self.motion = motion
+        self.ownerScore = ownerScore
     }
 }
 

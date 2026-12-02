@@ -275,6 +275,9 @@ private struct OwnerStep: View {
                         .disabled(model.isEnrolling)
                 }
             }
+            if let error = model.enrolError, !model.isEnrolling {
+                Text(error).font(.callout).foregroundStyle(.orange)
+            }
             if model.enrolled {
                 @Bindable var coordinator = model.coordinator
                 Toggle("Only wake for me", isOn: $coordinator.settings.onlyWakeForMe)

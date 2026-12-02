@@ -202,7 +202,7 @@ import Testing
     @Test func calibrateAndEnrolGiveUpWhenNotRunning() async {
         let lab = VisionLab()
         #expect(await lab.calibrate(seconds: 0.1) == nil)
-        #expect(await lab.enrolOwner(samples: 2) { _ in } == nil)
+        #expect(await lab.enrolOwner(samples: 2) { _ in } == .failure(.incomplete))
     }
 
     @Test func calibrationIsKeptForDistance() {

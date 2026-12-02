@@ -13,6 +13,10 @@ private func unit(_ axis: Int, tilt: Float = 0, toward other: Int = 127) -> [Flo
     return FaceRecognizer.normalised(v)
 }
 
+private func matches(_ embedding: [Float], _ signature: FaceSignature) -> Bool {
+    FaceRecognizer.score(embedding, signature) >= signature.threshold
+}
+
 @Suite struct FaceRecognizerTests {
     @Test func cosineOfKnownVectors() {
         #expect(FaceRecognizer.cosine([1, 0], [1, 0]) == 1)
@@ -24,11 +28,11 @@ private func unit(_ axis: Int, tilt: Float = 0, toward other: Int = 127) -> [Flo
     @Test func matchesUsesTheBestVectorAgainstTheThreshold() {
         let signature = FaceSignature(vectors: [unit(0), unit(1)], threshold: 0.55)
         // cos(45 deg) = 0.707 passes, cos(60 deg) = 0.5 does not.
-        #expect(FaceRecognizer.matches(FaceRecognizer.normalised([0, 1, 1] + .init(repeating: 0, count: 125)), signature))
+        #expect(matches(FaceRecognizer.normalised([0, 1, 1] + .init(repeating: 0, count: 125)), signature))
         let sixty = [Float](arrayLiteral: 0.5, 0.8660254) + .init(repeating: 0, count: 126)
-        #expect(FaceRecognizer.matches(sixty, signature))
-        #expect(!FaceRecognizer.matches(unit(2), signature))
-        #expect(!FaceRecognizer.matches(unit(2), FaceSignature(vectors: [], threshold: 0.55)))
+        #expect(matches(sixty, signature))
+        #expect(!matches(unit(2), signature))
+        #expect(FaceRecognizer.score(unit(2), FaceSignature(vectors: [])) == -1, "no vectors never match")
         #expect(FaceSignature(vectors: []).threshold == 0.55)
     }
 
@@ -44,14 +48,14 @@ private func unit(_ axis: Int, tilt: Float = 0, toward other: Int = 127) -> [Flo
         let samples = (0..<12).map { unit($0 % 3, tilt: Float($0 / 3) * 0.02) }
         let signature = try #require(FaceRecognizer.signature(from: samples))
         #expect(signature.vectors.count == 4)
-        #expect(signature.threshold == 0.55)
+        #expect(signature.threshold == 0.65, "tight poses calibrate to the top of the range")
         for v in signature.vectors { #expect(abs(v.reduce(0) { $0 + $1 * $1 } - 1) < 1e-4) }
         // The mean sits between the poses; each centroid sits on one pose.
         let mean = signature.vectors[0]
         #expect(abs(mean[0] - mean[1]) < 0.05 && abs(mean[1] - mean[2]) < 0.05)
         let axes = signature.vectors.dropFirst().map { c in c.indices.max { c[$0] < c[$1] }! }
         #expect(Set(axes) == [0, 1, 2])
-        for s in samples { #expect(FaceRecognizer.matches(s, signature)) }
+        for s in samples { #expect(matches(s, signature)) }
         #expect(FaceRecognizer.signature(from: samples) == signature, "same enrolment, same signature")
     }
 
@@ -60,14 +64,46 @@ private func unit(_ axis: Int, tilt: Float = 0, toward other: Int = 127) -> [Flo
         let owner = (0..<14).map { unit(0, tilt: Float($0) * 0.02, toward: 1) }
         let stray = unit(64)
         let signature = try #require(FaceRecognizer.signature(from: owner + [stray]))
-        #expect(!FaceRecognizer.matches(stray, signature))
-        for s in owner { #expect(FaceRecognizer.matches(s, signature)) }
+        #expect(!matches(stray, signature))
+        for s in owner { #expect(matches(s, signature)) }
     }
 
     @Test func oneTightPoseStillGivesASignature() throws {
         let samples = (0..<10).map { _ in unit(5) }
         let signature = try #require(FaceRecognizer.signature(from: samples))
         #expect(signature.vectors.count == 2, "identical samples collapse to one centroid")
+    }
+
+    @Test func thresholdIsTheFifthPercentileLessAMarginClamped() {
+        let scores = (0..<20).map { 0.6 + Float($0) * 0.01 }
+        #expect(abs(FaceRecognizer.threshold(fromOwnScores: scores) - 0.55) < 1e-6, "p5 of 20 is the lowest")
+        #expect(FaceRecognizer.threshold(fromOwnScores: Array(repeating: 0.3, count: 20)) == 0.45, "clamped up")
+        #expect(FaceRecognizer.threshold(fromOwnScores: Array(repeating: 0.99, count: 20)) == 0.65, "clamped down")
+        #expect(FaceRecognizer.threshold(fromOwnScores: []) == FaceRecognizer.defaultThreshold)
+        // With 40 scores the 5th percentile is the second lowest, so one bad frame does not set it.
+        let forty = [Float(0.1)] + (0..<39).map { _ in Float(0.62) }
+        #expect(abs(FaceRecognizer.threshold(fromOwnScores: forty) - 0.57) < 1e-6)
+    }
+
+    @Test func enrolmentCalibratesTheThresholdFromLeaveOneOutScores() throws {
+        // Twelve samples each tilted a different way, so each scores well below 1 against the others.
+        let samples = (0..<12).map { i -> [Float] in
+            var v = [Float](repeating: 0, count: 128)
+            v[0] = 1
+            v[1 + i] = 1.5
+            return FaceRecognizer.normalised(v)
+        }
+        let signature = try #require(FaceRecognizer.signature(from: samples))
+        #expect(signature.threshold > 0.45 && signature.threshold < 0.65, "set by the samples, not a bound: \(signature.threshold)")
+        for s in samples { #expect(matches(s, signature)) }
+    }
+
+    @Test func outlierSamplesAreDroppedBeforeTheSignature() throws {
+        let owner = (0..<10).map { unit(0, tilt: Float($0) * 0.02, toward: 1) }
+        let strangers = [unit(64), unit(65)]
+        let signature = try #require(FaceRecognizer.signature(from: owner + strangers))
+        #expect(signature == FaceRecognizer.signature(from: owner), "the strangers changed nothing")
+        #expect(FaceRecognizer.signature(from: Array(owner.prefix(9)) + strangers) == nil, "too few left after dropping")
     }
 
     @Test func similarityRecoversAKnownTransform() throws {

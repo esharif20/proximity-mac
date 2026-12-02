@@ -31,7 +31,7 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
         var calibrationStart: Double?
         /// The owner's face signature; nil means recognition is off and no model is loaded.
         var signature: FaceSignature?
-        /// An owner check in progress, holding its sample until the following frames decide `owner`.
+        /// An owner check in progress, holding its sample until later frames decide `owner`.
         var ownerCheck: OwnerCheck?
 
         var wantsCamera: Bool { mode != .off || calibrationWidths != nil }
@@ -71,6 +71,16 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
             s.signature = signature
             s.ownerCheck = nil
         }
+        keepModelWhileAway()
+    }
+
+    /// While Away every wake depends on the owner check, so the model stays loaded instead of reloading then.
+    private func keepModelWhileAway() {
+        let keep = state.withLock { $0.mode == .watching && $0.signature != nil }
+        frameQueue.async { [self] in
+            if keep, recognizer == nil { recognizer = FaceRecognizer() }
+            recognizer?.keepLoaded(keep)
+        }
     }
 
     public func setMode(_ mode: SamplingMode) {
@@ -84,6 +94,7 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
             s.motionTally = MotionTally()
             if s.calibrationWidths == nil { s.throttle = FrameThrottle(interval: FrameThrottle.interval(for: mode)) }
         }
+        keepModelWhileAway()
         reconcile()
     }
 
@@ -256,10 +267,10 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
             let change = grid.map { s.motion.compare($0) } ?? MotionGate.Change()
             s.motionTally.note(change)
             if let grid { s.brightness = grid.brightness }
-            // The frames right after a sample finish its owner check, whatever the throttle says.
-            if s.ownerCheck != nil {
+            // An owner check takes its next frame once due, whatever the throttle says, and holds other passes.
+            if let check = s.ownerCheck {
                 if change.any { s.schedule.noteMotion() }
-                return (true, false, true, s.signature, s.brightness, false)
+                return (check.isDue(at: now), false, true, s.signature, s.brightness, false)
             }
             if s.calibrationWidths != nil {
                 return (s.throttle.shouldSample(at: now), true, false, s.signature, s.brightness, false)
@@ -272,10 +283,12 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
         let imageWidth = Double(CVPixelBufferGetWidth(pixels))
 
         if continuing, let signature {
-            // The largest face is the one checked, so a larger stranger in front makes the answer false.
-            let match = vision.largestFace(in: pixels, imageWidth: imageWidth)
-                .map { ownerMatches(pixels, face: $0.observation, signature: signature) } ?? false
-            finishOwnerCheck(match)
+            // The largest face is the one checked, so a larger stranger in front lowers the score.
+            let score = vision.largestFace(in: pixels, imageWidth: imageWidth).flatMap { face in
+                OwnerCheck.usable(face.measure, imageWidthPx: imageWidth, brightness: brightness)
+                    ? ownerScore(pixels, face: face.observation, signature: signature) : nil
+            }
+            finishOwnerCheck(score, at: now)
             return
         }
 
@@ -292,13 +305,15 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
         let calibration = state.withLock { $0.calibration }
         let observation = Self.observation(
             face: face.measure, bodyWidthPx: nil, imageWidthPx: imageWidth, calibration: calibration, brightness: brightness)
-        guard let signature, OwnerCheck.wanted(for: observation) else {
+        guard let signature, OwnerCheck.wanted(for: observation),
+              OwnerCheck.usable(face.measure, imageWidthPx: imageWidth, brightness: brightness)
+        else {
             deliver(observation)
             return
         }
-        let match = ownerMatches(pixels, face: face.observation, signature: signature)
-        state.withLock { $0.ownerCheck = OwnerCheck(observation: observation, started: now) }
-        finishOwnerCheck(match)
+        let score = ownerScore(pixels, face: face.observation, signature: signature)
+        state.withLock { $0.ownerCheck = OwnerCheck(observation: observation, started: now, threshold: signature.threshold) }
+        finishOwnerCheck(score, at: now)
     }
 
     /// Hands an Observation to the handler with the motion seen since the previous one, and starts counting again.
@@ -323,29 +338,30 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
             imageWidthPx: imageWidth, calibration: calibration, deskRadiusCm: deskRadiusCm, brightness: brightness)
     }
 
-    /// Records one frame's answer and delivers the held sample once the check has decided.
-    private func finishOwnerCheck(_ match: Bool) {
+    /// Records one frame's score (nil when unusable) and delivers the held sample once the check has decided.
+    private func finishOwnerCheck(_ score: Float?, at now: Double) {
         let decided = state.withLock { s -> (Observation, (@Sendable (Observation) -> Void)?)? in
             guard var check = s.ownerCheck else { return nil }
-            guard let owner = check.record(match) else {
+            guard let decision = check.record(score, at: now) else {
                 s.ownerCheck = check
                 return nil
             }
             s.ownerCheck = nil
             var observation = s.motionTally.stamp(check.observation)
-            observation.owner = owner
+            observation.owner = decision.owner
+            observation.ownerScore = decision.score.map(Double.init)
             return (observation, s.handler)
         }
         if let (observation, handler) = decided { handler?(observation) }
     }
 
     /// Runs on `frameQueue` only.
-    private func ownerMatches(_ pixels: CVPixelBuffer, face: VNFaceObservation, signature: FaceSignature) -> Bool {
+    private func ownerScore(_ pixels: CVPixelBuffer, face: VNFaceObservation, signature: FaceSignature) -> Float? {
         if recognizer == nil { recognizer = FaceRecognizer() }
         guard let recognizer, let aligned = vision.landmarks(of: face, in: pixels),
               let embedding = recognizer.embedding(of: pixels, face: aligned)
-        else { return false }
-        return FaceRecognizer.matches(embedding, signature)
+        else { return nil }
+        return FaceRecognizer.score(embedding, signature)
     }
 
     // MARK: - Pure decisions, tested without a camera
@@ -382,22 +398,30 @@ public final class CameraSource: PresenceSource, @unchecked Sendable {
     }
 }
 
-/// One owner measurement: the sampled frame plus the next frames at the sensor rate (about 130 ms at
-/// 15 fps). Three frames in a row must match, so one lucky frame of a stranger never counts as the owner.
+/// One owner measurement: three frames at least `spacing` apart, about 1 s in all, decided on their mean
+/// score, so one lucky frame of a stranger never counts as the owner. Any unusable frame (no face, turned
+/// away, too small, too dark, no embedding) ends the check as unknown: unsure never wakes the screens.
 struct OwnerCheck {
     static let frames = 3
+    static let spacing = 0.4
     /// Beyond this the face is too small for a reliable embedding, so `owner` stays unknown.
     static let maxDistanceCm = 150.0
+    /// Below this face width, in a 640-wide frame, the SFace crop is mostly upscaled blur.
+    static let minFaceWidthPx = 80.0
     /// A check whose frames stopped coming (mode change, camera stopped) is dropped, not delivered late.
-    static let maxAge = 1.0
+    /// Long enough for three frames from a 1 fps camera.
+    static let maxAge = 2.5
 
     var observation: Observation
     var started: Double
-    private(set) var matched = 0
+    var threshold: Float
+    private(set) var scores: [Float] = []
+    private var lastFrame = -Double.infinity
 
-    init(observation: Observation, started: Double) {
+    init(observation: Observation, started: Double, threshold: Float = FaceRecognizer.defaultThreshold) {
         self.observation = observation
         self.started = started
+        self.threshold = threshold
     }
 
     static func wanted(for observation: Observation) -> Bool {
@@ -405,13 +429,26 @@ struct OwnerCheck {
         return distance <= maxDistanceCm
     }
 
+    /// Whether a face is good enough to score: big enough, facing the camera, and lit.
+    static func usable(_ face: CameraSource.FaceMeasure, imageWidthPx: Double, brightness: Double?) -> Bool {
+        guard let yaw = face.yawDegrees, let pitch = face.pitchDegrees, imageWidthPx > 0 else { return false }
+        return face.widthPx * CameraSource.captureWidthPx / imageWidthPx >= minFaceWidthPx
+            && abs(yaw) <= CameraSource.maxYawDegrees && abs(pitch) <= CameraSource.maxPitchDegrees
+            && (brightness ?? 1) >= CameraSource.darkBrightness
+    }
+
     func isStale(at now: Double) -> Bool { now - started > Self.maxAge }
 
-    /// nil while more frames are needed. The first miss decides false at once, saving the rest.
-    mutating func record(_ match: Bool) -> Bool? {
-        guard match else { return false }
-        matched += 1
-        return matched >= Self.frames ? true : nil
+    func isDue(at now: Double) -> Bool { now - lastFrame >= Self.spacing }
+
+    /// nil while more frames are needed. An unusable frame (nil score) decides unknown at once.
+    mutating func record(_ score: Float?, at now: Double) -> (owner: Bool?, score: Float?)? {
+        guard let score else { return (nil, nil) }
+        lastFrame = now
+        scores.append(score)
+        guard scores.count >= Self.frames else { return nil }
+        let mean = scores.reduce(0, +) / Float(scores.count)
+        return (mean >= threshold, mean)
     }
 }
 
@@ -567,7 +604,12 @@ private final class VisionPipeline {
     }
 
     /// Built on first use, so a Mac without an owner signature never loads the landmarks model.
-    private lazy var landmarks = VNDetectFaceLandmarksRequest()
+    private lazy var landmarks: VNDetectFaceLandmarksRequest = {
+        // Pinned to the revision enrolment uses, so both align faces from the same landmarks.
+        let request = VNDetectFaceLandmarksRequest()
+        request.revision = VNDetectFaceLandmarksRequestRevision3
+        return request
+    }()
 
     func largestFace(in pixels: CVPixelBuffer, imageWidth: Double) -> (measure: CameraSource.FaceMeasure, observation: VNFaceObservation)? {
         guard (try? handler.perform([faces], on: pixels)) != nil,

@@ -255,30 +255,63 @@ import Testing
 @Suite struct CameraSourceOwnerTests {
     static let close = Observation(source: .camera, person: true, distanceCm: 60, facingScreen: true)
 
-    /// Feeds frame answers until the check decides; returns the answer and how many frames it took.
-    static func run(_ answers: [Bool]) -> (owner: Bool?, frames: Int) {
-        var check = OwnerCheck(observation: close, started: 0)
-        for (i, match) in answers.enumerated() {
-            if let owner = check.record(match) { return (owner, i + 1) }
+    /// Feeds frame scores 0.4 s apart until the check decides; returns the decision and how many frames it took.
+    static func run(_ scores: [Float?], threshold: Float = 0.55) -> (decision: (owner: Bool?, score: Float?)?, frames: Int) {
+        var check = OwnerCheck(observation: close, started: 0, threshold: threshold)
+        for (i, score) in scores.enumerated() {
+            if let decision = check.record(score, at: Double(i) * OwnerCheck.spacing) { return (decision, i + 1) }
         }
-        return (nil, answers.count)
+        return (nil, scores.count)
     }
 
-    @Test func threeMatchingFramesMakeTheOwner() {
-        let result = Self.run([true, true, true])
-        #expect(result.owner == true)
-        #expect(result.frames == 3)
+    @Test func threeFramesDecideOnTheirMeanScore() throws {
+        let owner = try #require(Self.run([0.7, 0.6, 0.65]).decision)
+        #expect(owner.owner == true)
+        #expect(abs((owner.score ?? 0) - 0.65) < 1e-6)
+        let stranger = try #require(Self.run([0.7, 0.3, 0.4]).decision)
+        #expect(stranger.owner == false, "one high frame does not carry two low ones")
+        #expect(try #require(Self.run([0.5, 0.5, 0.5], threshold: 0.45).decision).owner == true, "the signature's own threshold")
     }
 
-    @Test(arguments: [[false], [true, false], [true, true, false]])
-    func anyMissIsNotTheOwnerAndStopsAtOnce(answers: [Bool]) {
-        let result = Self.run(answers + [true, true, true])
-        #expect(result.owner == false)
-        #expect(result.frames == answers.count)
+    @Test func oneLowFrameAmongGoodOnesStillPasses() throws {
+        #expect(try #require(Self.run([0.75, 0.4, 0.7]).decision).owner == true)
     }
 
-    @Test func twoMatchesAloneDecideNothing() {
-        #expect(Self.run([true, true]).owner == nil)
+    @Test(arguments: [0, 1, 2])
+    func anUnusableFrameEndsTheCheckAsUnknown(at index: Int) throws {
+        var scores: [Float?] = [0.9, 0.9, 0.9]
+        scores[index] = nil
+        let result = Self.run(scores)
+        let decision = try #require(result.decision)
+        #expect(decision.owner == nil, "unknown, never false")
+        #expect(decision.score == nil)
+        #expect(result.frames == index + 1)
+    }
+
+    @Test func twoFramesAloneDecideNothing() {
+        #expect(Self.run([0.9, 0.9]).decision == nil)
+    }
+
+    @Test func framesAreSpreadOverAboutASecond() {
+        var check = OwnerCheck(observation: Self.close, started: 0)
+        #expect(check.isDue(at: 0))
+        _ = check.record(0.9, at: 0)
+        #expect(!check.isDue(at: 0.13), "the next camera frame is too soon")
+        #expect(check.isDue(at: 0.4))
+    }
+
+    @Test func onlyAGoodFaceIsScored() {
+        typealias Face = CameraSource.FaceMeasure
+        let good = Face(widthPx: 120, yawDegrees: 5, pitchDegrees: -5)
+        #expect(OwnerCheck.usable(good, imageWidthPx: 640, brightness: 0.4))
+        #expect(OwnerCheck.usable(good, imageWidthPx: 640, brightness: nil), "no grid yet is not dark")
+        #expect(!OwnerCheck.usable(Face(widthPx: 70, yawDegrees: 0, pitchDegrees: 0), imageWidthPx: 640, brightness: 0.4))
+        #expect(OwnerCheck.usable(Face(widthPx: 160, yawDegrees: 0, pitchDegrees: 0), imageWidthPx: 1280, brightness: 0.4),
+                "width is judged at 640 wide")
+        #expect(!OwnerCheck.usable(Face(widthPx: 120, yawDegrees: 35, pitchDegrees: 0), imageWidthPx: 640, brightness: 0.4))
+        #expect(!OwnerCheck.usable(Face(widthPx: 120, yawDegrees: 0, pitchDegrees: -30), imageWidthPx: 640, brightness: 0.4))
+        #expect(!OwnerCheck.usable(Face(widthPx: 120), imageWidthPx: 640, brightness: 0.4), "no pose, no score")
+        #expect(!OwnerCheck.usable(good, imageWidthPx: 640, brightness: 0.02), "too dark")
     }
 
     @Test func onlyACloseSightingIsChecked() {
@@ -299,8 +332,8 @@ import Testing
 
     @Test func aCheckWhoseFramesStopIsDropped() {
         let check = OwnerCheck(observation: Self.close, started: 10)
-        #expect(!check.isStale(at: 10.2))
-        #expect(check.isStale(at: 11.1))
+        #expect(!check.isStale(at: 12.4))
+        #expect(check.isStale(at: 12.6))
     }
 
     @Test func theHeldSampleKeepsItsMeasurements() {
